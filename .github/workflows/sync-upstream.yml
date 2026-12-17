@@ -1,0 +1,143 @@
+# Keeps the fork's main in step with pingdotgg/t3code. See docs/fork-sync.md.
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync main with upstream
+    if: github.repository == 'BeytullahCengiz88/nexcode'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      UPSTREAM_REPO: pingdotgg/t3code
+      UPSTREAM_BRANCH: main
+      TARGET_BRANCH: main
+      USING_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
+    steps:
+      # GITHUB_TOKEN can never push commits that change .github/workflows; an optional
+      # SYNC_TOKEN (fine-grained PAT: Contents + Workflows read/write) can.
+      - name: Check out fork main with full history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream main
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+      - name: Fast-forward or merge upstream into main
+        id: sync
+        run: |
+          set -euo pipefail
+          upstream_ref="upstream/${UPSTREAM_BRANCH}"
+          before="$(git rev-parse HEAD)"
+          upstream_sha="$(git rev-parse "${upstream_ref}")"
+          incoming="$(git rev-list --count "HEAD..${upstream_ref}")"
+          {
+            echo "before=${before}"
+            echo "upstream=${upstream_sha}"
+            echo "incoming=${incoming}"
+          } >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "${upstream_ref}" HEAD; then
+            echo "Already up to date with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} (${upstream_sha})."
+            echo "result=up-to-date" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          workflow_files="$(git diff --name-only "HEAD...${upstream_ref}" -- .github/workflows | tr '\n' ' ')"
+          echo "workflow_files=${workflow_files}" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor HEAD "${upstream_ref}"; then
+            git merge --ff-only "${upstream_ref}"
+            echo "result=fast-forward" >> "$GITHUB_OUTPUT"
+          elif git merge --no-ff --no-edit -m "chore: merge upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}" "${upstream_ref}"; then
+            echo "result=merge" >> "$GITHUB_OUTPUT"
+          else
+            conflicts="$(git diff --name-only --diff-filter=U | tr '\n' ' ')"
+            git merge --abort
+            echo "result=conflict" >> "$GITHUB_OUTPUT"
+            echo "conflicts=${conflicts}" >> "$GITHUB_OUTPUT"
+            echo "::error title=Merge conflict::Merging ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} into ${TARGET_BRANCH} conflicts in: ${conflicts}. The merge was aborted and nothing was pushed. Resolve it manually."
+            exit 1
+          fi
+          echo "after=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Push main to origin
+        id: push
+        if: steps.sync.outputs.result == 'fast-forward' || steps.sync.outputs.result == 'merge'
+        run: |
+          set -uo pipefail
+          if git push origin "HEAD:refs/heads/${TARGET_BRANCH}" 2>&1 | tee push.log; then
+            echo "result=pushed" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -q "without \`workflow" push.log; then
+            echo "result=workflow-permission" >> "$GITHUB_OUTPUT"
+            echo "::error title=Push rejected: workflow files::Upstream changed files under .github/workflows, and this token is not allowed to push workflow changes. Add a SYNC_TOKEN secret (fine-grained PAT with Contents + Workflows read/write) or use 'Sync fork' in the GitHub UI once. See docs/fork-sync.md."
+          else
+            echo "result=failed" >> "$GITHUB_OUTPUT"
+            echo "::error title=Push failed::git push to ${TARGET_BRANCH} failed. See the log above."
+          fi
+          exit 1
+
+      - name: Write job summary
+        if: always() && steps.sync.outcome != 'skipped'
+        env:
+          RESULT: ${{ steps.sync.outputs.result }}
+          BEFORE: ${{ steps.sync.outputs.before }}
+          AFTER: ${{ steps.sync.outputs.after }}
+          UPSTREAM_SHA: ${{ steps.sync.outputs.upstream }}
+          INCOMING: ${{ steps.sync.outputs.incoming }}
+          CONFLICTS: ${{ steps.sync.outputs.conflicts }}
+          WORKFLOW_FILES: ${{ steps.sync.outputs.workflow_files }}
+          PUSH_RESULT: ${{ steps.push.outputs.result }}
+        run: |
+          {
+            echo "## Upstream sync: ${UPSTREAM_REPO}@${UPSTREAM_BRANCH} → ${TARGET_BRANCH}"
+            echo
+            echo "- Token: $([ "${USING_SYNC_TOKEN}" = "true" ] && echo "SYNC_TOKEN secret" || echo "GITHUB_TOKEN")"
+            echo "- Fork main before: \`${BEFORE:-unknown}\`"
+            echo "- Upstream main: \`${UPSTREAM_SHA:-unknown}\` (${INCOMING:-0} new commit(s))"
+            [ -n "${WORKFLOW_FILES}" ] && echo "- Incoming workflow file changes: \`${WORKFLOW_FILES}\`"
+            echo
+            case "${RESULT}:${PUSH_RESULT}" in
+              up-to-date:*)
+                echo "Already up to date. Nothing to do." ;;
+              fast-forward:pushed)
+                echo "Fast-forwarded main to \`${AFTER}\` and pushed." ;;
+              merge:pushed)
+                echo "Merged upstream into main as \`${AFTER}\` and pushed." ;;
+              conflict:*)
+                echo "**Merge conflict.** The merge was aborted and nothing was pushed."
+                echo
+                echo "Conflicting files: \`${CONFLICTS}\`"
+                echo
+                echo "Resolve locally: \`git fetch https://github.com/${UPSTREAM_REPO}.git ${UPSTREAM_BRANCH} && git merge FETCH_HEAD\`, then push main." ;;
+              *:workflow-permission)
+                echo "**Push rejected: upstream changed workflow files.** GitHub does not let \`GITHUB_TOKEN\` (or a token without the Workflows permission) push commits that change \`.github/workflows\`. Nothing was pushed."
+                echo
+                echo "Fix: add a \`SYNC_TOKEN\` repository secret (fine-grained PAT, this repo only, Contents + Workflows read/write) and re-run, or click **Sync fork** in the GitHub UI once. See \`docs/fork-sync.md\`." ;;
+              *)
+                echo "**Sync failed.** Check the step logs above." ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"
