@@ -96,6 +96,8 @@ We wanted something performant, remote-ready, and truly open. If we ever go the 
 
 [All docs](./docs/README.md) has the full list.
 
+This fork syncs `main` with upstream daily; see [Fork sync](./docs/fork-sync.md).
+
 ## Contributing
 
 We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
