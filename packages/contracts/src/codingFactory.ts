@@ -135,6 +135,12 @@ const FactoryBoardTask = Schema.Struct({
   dependsOn: Schema.Array(FactoryTaskId),
 });
 
+const FactoryEnvironment = Schema.Struct({
+  stage: Schema.Literals(["dev", "sandbox", "production"]),
+  tenant: Schema.optional(TrimmedNonEmptyString),
+});
+export type FactoryEnvironment = typeof FactoryEnvironment.Type;
+
 export const FactoryBoard = Schema.Struct({
   ...storedDocumentFields,
   requestId: FactoryRequestId,
@@ -144,10 +150,7 @@ export const FactoryBoard = Schema.Struct({
     out: Schema.Array(TrimmedNonEmptyString),
   }),
   users: Schema.Array(TrimmedNonEmptyString),
-  environment: Schema.Struct({
-    stage: Schema.Literals(["dev", "sandbox", "production"]),
-    tenant: Schema.optional(TrimmedNonEmptyString),
-  }),
+  environment: FactoryEnvironment,
   sharedFacts: Schema.Record(Schema.String, Schema.String),
   definitionOfDone: Schema.Array(TrimmedNonEmptyString),
   interviews: Schema.Array(FactoryInterviewId),
@@ -168,6 +171,9 @@ export const FactoryBrief = Schema.Struct({
   taskId: FactoryTaskId,
   requestId: FactoryRequestId,
   domain: FactoryDomain,
+  // Approvals, launches, and results are keyed by brief revision, so a new environment has to be a
+  // new brief revision or work done in dev would count for production.
+  environment: FactoryEnvironment,
   storeRoot: TrimmedNonEmptyString.check(isAbsoluteStoreRoot),
   thinSlice: TrimmedNonEmptyString,
   dependsOn: Schema.Array(FactoryTaskId),
@@ -199,7 +205,7 @@ export const FactoryLaunchRecord = Schema.Struct({
   attempt: PositiveInt,
   clientRequestId: TrimmedNonEmptyString.annotate({
     description:
-      "delegate_task key <requestId>:<taskId>:r<briefRevision>:a<attempt>. A retry reuses it.",
+      "delegate_task key <requestId>:<taskId>:r<briefRevision>:a<attempt>. It dedupes within one provider session only.",
   }),
   delegatedTaskId: Schema.optional(NodeId),
   launchedAt: IsoDateTime,
@@ -254,7 +260,10 @@ export const FactoryTaskResult = Schema.Struct({
     }),
   ),
   finishedAt: IsoDateTime,
-}).annotate({ description: "Written by the sub-agent of that attempt." });
+}).annotate({
+  description:
+    "Written by the sub-agent of that attempt, or by the orchestrator when the child ended without one.",
+});
 export type FactoryTaskResult = typeof FactoryTaskResult.Type;
 
 export const FactoryApproval = Schema.Struct({
@@ -375,12 +384,13 @@ export const decodeInputRef = Schema.decodeUnknownSync(InputRef, strictDecode);
 export const decodeArtifactPointer = Schema.decodeUnknownSync(ArtifactPointer, strictDecode);
 
 export const FACTORY_DOCUMENT_WRITERS = {
-  board: "orchestrator",
-  brief: "orchestrator",
-  launch: "orchestrator",
-  approval: "orchestrator",
-  interview: "interviewing-agent",
-  result: "sub-agent",
+  board: ["orchestrator"],
+  brief: ["orchestrator"],
+  launch: ["orchestrator"],
+  approval: ["orchestrator"],
+  interview: ["interviewing-agent"],
+  // The orchestrator only records an attempt whose child ended without a result.
+  result: ["sub-agent", "orchestrator"],
 } as const;
 export type FactoryDocumentKind = keyof typeof FACTORY_DOCUMENT_WRITERS;
 
@@ -464,6 +474,12 @@ export type FactoryGraphIssue =
       readonly briefDomain: FactoryDomain;
     }
   | {
+      readonly code: "briefEnvironmentMismatch";
+      readonly taskId: FactoryTaskId;
+      readonly boardEnvironment: FactoryEnvironment;
+      readonly briefEnvironment: FactoryEnvironment;
+    }
+  | {
       readonly code: "briefDependsOnMismatch";
       readonly taskId: FactoryTaskId;
       readonly boardDependsOn: readonly FactoryTaskId[];
@@ -505,6 +521,9 @@ const sameIdMultiset = (left: readonly string[], right: readonly string[]): bool
   const sortedRight = [...right].sort();
   return sortedLeft.every((id, index) => id === sortedRight[index]);
 };
+
+const sameEnvironment = (left: FactoryEnvironment, right: FactoryEnvironment): boolean =>
+  left.stage === right.stage && left.tenant === right.tenant;
 
 const findCycle = <Id extends string>(
   edges: ReadonlyMap<Id, readonly Id[]>,
@@ -608,6 +627,14 @@ export function validateFactoryTaskGraph(
           taskId: brief.taskId,
           boardDomain: boardTask.domain,
           briefDomain: brief.domain,
+        });
+      }
+      if (!sameEnvironment(board.environment, brief.environment)) {
+        issues.push({
+          code: "briefEnvironmentMismatch",
+          taskId: brief.taskId,
+          boardEnvironment: board.environment,
+          briefEnvironment: brief.environment,
         });
       }
       if (!sameIdMultiset(boardTask.dependsOn, brief.dependsOn)) {
@@ -726,17 +753,13 @@ export type FactoryInterviewIssue =
       readonly path?: readonly FactoryDecisionId[];
     };
 
-const GENERIC_REPLIES = new Set([
-  "ok",
-  "okay",
-  "continue",
-  "ok, continue",
-  "go on",
-  "sure",
-  "fine",
-]);
+const GENERIC_REPLY_WORDS = new Set(["ok", "okay", "continue", "go", "on", "sure", "fine"]);
 
-const normalizeReply = (reply: string): string => reply.trim().toLowerCase().replace(/\s+/g, " ");
+// Words only, so punctuation or an emoji cannot make a generic reply look explicit.
+const replyIsGeneric = (reply: string): boolean =>
+  (reply.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).every((word) =>
+    GENERIC_REPLY_WORDS.has(word),
+  );
 
 const mentionsQuestionNumber = (reply: string, questionNumbers: readonly number[]): boolean => {
   const tokens = reply.match(/\d+/g);
@@ -749,9 +772,9 @@ const replyIsNotExplicit = (
   reply: string,
   questionNumbers: readonly number[] | undefined,
 ): boolean => {
-  if (GENERIC_REPLIES.has(normalizeReply(reply))) return true;
+  if (replyIsGeneric(reply)) return true;
   if (questionNumbers === undefined || questionNumbers.length <= 1) return false;
-  return /^yes\b/i.test(reply.trim()) && !mentionsQuestionNumber(reply, questionNumbers);
+  return /^(?:yes|agreed)\b/i.test(reply.trim()) && !mentionsQuestionNumber(reply, questionNumbers);
 };
 
 const roundVerdict = (round: FactoryInterviewRound): "accept" | "reject" | "modify" | undefined =>
@@ -1040,6 +1063,8 @@ export const FactoryTaskStatus = Schema.Literals(FACTORY_TASK_STATUSES);
 export type FactoryTaskStatus = typeof FactoryTaskStatus.Type;
 
 // done -> ready is a new brief revision or a stale upstream, not an in-place edit.
+// Any status can return to draft: the board's environment moved, or a new brief revision links an
+// interview that is still open.
 // failed and blocked return to running when a later attempt is launched.
 export const FACTORY_TASK_TRANSITIONS = {
   draft: ["waitingOnDependencies", "ready", "awaitingProductionApproval"],
@@ -1047,6 +1072,7 @@ export const FACTORY_TASK_TRANSITIONS = {
   ready: ["draft", "waitingOnDependencies", "awaitingProductionApproval", "running", "cancelled"],
   awaitingProductionApproval: ["draft", "waitingOnDependencies", "ready", "running", "cancelled"],
   running: [
+    "draft",
     "ready",
     "waitingOnDependencies",
     "awaitingProductionApproval",
@@ -1055,9 +1081,30 @@ export const FACTORY_TASK_TRANSITIONS = {
     "failed",
     "cancelled",
   ],
-  blocked: ["running", "ready", "waitingOnDependencies", "awaitingProductionApproval", "cancelled"],
-  failed: ["running", "ready", "waitingOnDependencies", "awaitingProductionApproval", "cancelled"],
-  done: ["ready", "waitingOnDependencies", "awaitingProductionApproval", "running", "cancelled"],
+  blocked: [
+    "draft",
+    "running",
+    "ready",
+    "waitingOnDependencies",
+    "awaitingProductionApproval",
+    "cancelled",
+  ],
+  failed: [
+    "draft",
+    "running",
+    "ready",
+    "waitingOnDependencies",
+    "awaitingProductionApproval",
+    "cancelled",
+  ],
+  done: [
+    "draft",
+    "ready",
+    "waitingOnDependencies",
+    "awaitingProductionApproval",
+    "running",
+    "cancelled",
+  ],
   cancelled: ["draft", "waitingOnDependencies", "ready", "awaitingProductionApproval", "running"],
 } as const satisfies Record<FactoryTaskStatus, readonly FactoryTaskStatus[]>;
 
@@ -1076,24 +1123,24 @@ export interface DeriveFactoryTaskStatusInput {
   readonly board: FactoryBoard;
   readonly brief: FactoryBrief;
   readonly session?: FactoryInterviewSession;
-  readonly result?: FactoryTaskResult;
+  /** Every stored result for the task, in any order. */
+  readonly results: ReadonlyArray<FactoryTaskResult>;
   readonly approval?: FactoryApproval;
   readonly launch?: FactoryLaunchRecord;
-  readonly childActive: boolean;
   readonly upstreamStatuses: Readonly<Record<string, FactoryTaskStatus>>;
   readonly upstreamResults: ReadonlyArray<FactoryUpstreamResultRef>;
 }
 
-const resultForBrief = (
+const resultsForBrief = (
   brief: FactoryBrief,
-  result: FactoryTaskResult | undefined,
-): FactoryTaskResult | undefined =>
-  result !== undefined &&
-  result.requestId === brief.requestId &&
-  result.taskId === brief.taskId &&
-  result.briefRevision === brief.revision
-    ? result
-    : undefined;
+  results: ReadonlyArray<FactoryTaskResult>,
+): ReadonlyArray<FactoryTaskResult> =>
+  results.filter(
+    (result) =>
+      result.requestId === brief.requestId &&
+      result.taskId === brief.taskId &&
+      result.briefRevision === brief.revision,
+  );
 
 const sameConsumedResult = (
   consumed: { readonly briefRevision: number; readonly attempt: number },
@@ -1118,22 +1165,6 @@ const doneResultIsStale = (
   return false;
 };
 
-const launchIsNewerThan = (
-  launch: FactoryLaunchRecord,
-  result: FactoryTaskResult | undefined,
-): boolean => {
-  if (
-    result === undefined ||
-    result.taskId !== launch.taskId ||
-    result.requestId !== launch.requestId
-  ) {
-    return true;
-  }
-  if (launch.briefRevision !== result.briefRevision)
-    return launch.briefRevision > result.briefRevision;
-  return launch.attempt > result.attempt;
-};
-
 const hasProductionApproval = (
   brief: FactoryBrief,
   approval: FactoryApproval | undefined,
@@ -1142,7 +1173,8 @@ const hasProductionApproval = (
   approval.requestId === brief.requestId &&
   approval.taskId === brief.taskId &&
   approval.briefRevision === brief.revision &&
-  approval.approvedBy.kind === "user";
+  approval.approvedBy.kind === "user" &&
+  !replyIsGeneric(approval.userReply);
 
 const hasFinalInterviewConfirmation = (input: DeriveFactoryTaskStatusInput): boolean => {
   const confirmation = input.brief.interviewSessionId
@@ -1150,18 +1182,24 @@ const hasFinalInterviewConfirmation = (input: DeriveFactoryTaskStatusInput): boo
       ? input.session.finalConfirmation
       : undefined
     : input.board.finalConfirmation;
-  return confirmation?.verdict === "accept" || confirmation?.verdict === "modify";
+  return (
+    (confirmation?.verdict === "accept" || confirmation?.verdict === "modify") &&
+    !replyIsGeneric(confirmation.userReply)
+  );
 };
 
 // Cancelled for this brief revision stays cancelled; a later attempt does not clear it.
 // A result from an older brief revision is ignored, so a new revision can leave cancelled.
 export function deriveTaskStatus(input: DeriveFactoryTaskStatusInput): FactoryTaskStatus {
-  const current = resultForBrief(input.brief, input.result);
-  if (current?.outcome === "cancelled") return "cancelled";
+  const results = resultsForBrief(input.brief, input.results);
+  if (results.some((result) => result.outcome === "cancelled")) return "cancelled";
+  const latestAttempt = highestFactoryNumber(results.map((result) => result.attempt));
+  const current = results.find((result) => result.attempt === latestAttempt);
   const effective =
     current !== undefined && doneResultIsStale(current, input.upstreamResults)
       ? undefined
       : current;
+  if (!sameEnvironment(input.board.environment, input.brief.environment)) return "draft";
   if (
     input.board.environment.stage === "production" &&
     !hasProductionApproval(input.brief, input.approval)
@@ -1169,12 +1207,11 @@ export function deriveTaskStatus(input: DeriveFactoryTaskStatusInput): FactoryTa
     return "awaitingProductionApproval";
   }
   if (
-    input.childActive &&
     input.launch !== undefined &&
     input.launch.requestId === input.brief.requestId &&
     input.launch.taskId === input.brief.taskId &&
     input.launch.briefRevision === input.brief.revision &&
-    launchIsNewerThan(input.launch, input.result)
+    input.launch.attempt > (latestAttempt ?? 0)
   ) {
     return "running";
   }

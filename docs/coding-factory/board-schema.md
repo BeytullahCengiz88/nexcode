@@ -21,7 +21,12 @@ those fields.
 
 The path helpers in the schema module build these. `storeRoot` is an absolute path. Current board
 and current brief are the highest `revision`. Current result is the highest `attempt` whose
-`briefRevision` equals the current brief. `highestFactoryNumber` is that maximum.
+`briefRevision` equals the current brief. `highestFactoryNumber` is that maximum. Status needs every
+result of the task, not only the current one, because a cancelled attempt outranks a later one.
+
+The brief repeats the board's `environment`. Approvals, launches, and results are keyed by brief
+revision, so a changed stage or tenant needs a new brief revision, and that revision starts without
+them.
 
 ## Who writes what
 
@@ -34,7 +39,9 @@ and current brief are the highest `revision`. Current result is the highest `att
 | Interview | The interviewing agent of that attempt      |
 | Result    | The sub-agent of that attempt               |
 
-Each path names one writer. Two processes never share a file.
+Each path names one writer, with one exception. A child that was cancelled or crashed cannot write
+its result, so once the child has ended without one the orchestrator records `cancelled` or `failed`
+for that attempt. Creation is exclusive: if the child's own result is already there, it stands.
 
 ## Write protocol
 
@@ -50,7 +57,16 @@ Readers open the renamed file only, so they never see a partial write.
 
 The orchestrator writes the launch record before calling `delegate_task`. Its `clientRequestId` is
 `<requestId>:<taskId>:r<briefRevision>:a<attempt>`, and that same string is the tool's
-`clientRequestId`. A retry after a crash reattaches instead of starting a second child.
+`clientRequestId`. It also ends the `title`.
+
+`delegate_task` dedupes that key within one provider session only. After a restart the same key
+starts a second child. So a launch without a result is outstanding, and the orchestrator settles it
+before it launches anything for that task:
+
+1. Without `delegatedTaskId`, look for a subagent item whose title ends with the key in the
+   orchestrator thread's own activity. Its `subagentId` is the `delegatedTaskId`.
+2. If there is none, the child never started. Call `delegate_task` again for the same attempt.
+3. If the child has ended and left no result, record one.
 
 One live orchestrator per request.
 
@@ -58,24 +74,24 @@ One live orchestrator per request.
 
 `deriveTaskStatus` computes status from the current documents. First match wins:
 
-1. `cancelled`, when the result for this brief revision has outcome `cancelled`. A later attempt
+1. `cancelled`, when any result for this brief revision has outcome `cancelled`. A later attempt
    does not clear it. A result from an older brief revision is ignored, so a new revision can.
 2. A `done` result whose `consumed` entries are not the upstreams' current results is ignored.
-3. `awaitingProductionApproval` when `environment.stage` is `production` and no user approval
-   exists for this brief revision.
-4. `running`, when a child is active for a launch of this brief revision that is newer than the
-   stored result.
-5. `done`, `blocked`, or `failed` from that result.
-6. `waitingOnDependencies`, when a dependency is not `done`.
-7. `draft`, when there is no final interview confirmation of `accept` or `modify`. A brief with
-   `interviewSessionId` uses that session. Otherwise the board's `finalConfirmation` counts.
-8. `ready`.
+3. `draft`, when the brief's `environment` is not the board's. The brief needs a new revision.
+4. `awaitingProductionApproval` when `environment.stage` is `production` and no explicit user
+   approval exists for this brief revision.
+5. `running`, when a launch of this brief revision is newer than the current result.
+6. `done`, `blocked`, or `failed` from that result.
+7. `waitingOnDependencies`, when a dependency is not `done`.
+8. `draft`, when there is no explicit final interview confirmation of `accept` or `modify`. A brief
+   with `interviewSessionId` uses that session. Otherwise the board's `finalConfirmation` counts.
+9. `ready`.
 
 `FACTORY_TASK_TRANSITIONS` lists the changes a sequence of these documents can produce.
 `canTransition` reads it. `done` returns to `ready` only when the brief revision moves or the done
 result goes stale. `failed` and `blocked` return to `running` when the attempt increases.
 
-Explicitness of a confirmation reply is `validateInterview`'s job. Status reads the verdict.
+A generic reply, as defined under Interview, is not an explicit confirmation or approval.
 
 ## Interview
 
@@ -93,9 +109,9 @@ A confirmed round has an answer for every question and a non-empty summary. `fin
 whose re-ask chain ended that way. Decision records point at a confirmed `accept` or `modify` round
 in this session. `supersedes` points at a different existing decision and must not cycle.
 
-A confirmation whose reply is only `ok`, `okay`, `continue`, `ok, continue`, `go on`, `sure`, or
-`fine` is not explicit. `yes` is not explicit on a round with more than one question unless the
-reply names a question number.
+A confirmation whose reply holds only filler words such as `ok`, `continue`, `go on`, `sure`, or
+`fine`, in any combination or punctuation, is generic and not explicit. `yes` or `agreed` is not
+explicit on a round with more than one question unless the reply names a question number.
 
 ## Secrets
 

@@ -113,6 +113,7 @@ interface PlainBrief {
   taskId: string;
   requestId: string;
   domain: string;
+  environment: { stage: string; tenant?: string };
   storeRoot: string;
   thinSlice: string;
   dependsOn: string[];
@@ -135,6 +136,7 @@ const briefPlain = (
   taskId,
   requestId: "req-1",
   domain,
+  environment: { stage: "dev" },
   storeRoot: "/work/repo",
   thinSlice: `Slice for ${taskId}`,
   dependsOn: [...dependsOn],
@@ -428,9 +430,9 @@ describe("briefs, launches, and paths", () => {
       factoryResultPath("/work/repo", "req-1", "task-a", 1, 1),
     ];
     expect(new Set(paths).size).toBe(paths.length);
-    expect(FACTORY_DOCUMENT_WRITERS.board).toBe("orchestrator");
-    expect(FACTORY_DOCUMENT_WRITERS.result).toBe("sub-agent");
-    expect(FACTORY_DOCUMENT_WRITERS.interview).toBe("interviewing-agent");
+    expect(FACTORY_DOCUMENT_WRITERS.board).toEqual(["orchestrator"]);
+    expect(FACTORY_DOCUMENT_WRITERS.result).toEqual(["sub-agent", "orchestrator"]);
+    expect(FACTORY_DOCUMENT_WRITERS.interview).toEqual(["interviewing-agent"]);
     expect(highestFactoryNumber([1, 4, 2])).toBe(4);
     expect(highestFactoryNumber([])).toBeUndefined();
   });
@@ -506,6 +508,19 @@ describe("validateFactoryTaskGraph", () => {
         briefDomain: "sharepoint",
       }),
     );
+  });
+
+  it("reports a brief environment that disagrees with the board", () => {
+    const parts = validParts();
+    atIndex(parts.briefs, 2).environment = { stage: "dev", tenant: "contoso" };
+    expect(graphIssues(parts)).toEqual([
+      {
+        code: "briefEnvironmentMismatch",
+        taskId: "task-a",
+        boardEnvironment: { stage: "dev" },
+        briefEnvironment: { stage: "dev", tenant: "contoso" },
+      },
+    ]);
   });
 
   it("reports a brief dependsOn list that disagrees with the board", () => {
@@ -702,15 +717,27 @@ describe("validateInterview", () => {
   });
 
   it("flags a generic confirmation and accepts a reply that names the question", () => {
-    expect(
-      codes(issuesFor(sessionPlain([confirmedRound(1, { confirmation: accept("OK") })]))),
-    ).toEqual(["confirmationNotExplicit"]);
-    const multi = confirmedRound(1, {
-      questions: [question(1), question(2)],
-      answers: [answer(1), answer(2)],
-      confirmation: accept("yes"),
-    });
-    expect(codes(issuesFor(sessionPlain([multi])))).toEqual(["confirmationNotExplicit"]);
+    for (const reply of [
+      "OK",
+      "Ok!",
+      "OK, continue.",
+      "ok continue",
+      "Sure, go on.",
+      "\u{1F44D}",
+    ]) {
+      expect(
+        codes(issuesFor(sessionPlain([confirmedRound(1, { confirmation: accept(reply) })]))),
+        reply,
+      ).toEqual(["confirmationNotExplicit"]);
+    }
+    for (const reply of ["yes", "Agreed."]) {
+      const multi = confirmedRound(1, {
+        questions: [question(1), question(2)],
+        answers: [answer(1), answer(2)],
+        confirmation: accept(reply),
+      });
+      expect(codes(issuesFor(sessionPlain([multi]))), reply).toEqual(["confirmationNotExplicit"]);
+    }
     expect(
       issuesFor(
         sessionPlain([
@@ -977,14 +1004,17 @@ describe("deriveTaskStatus", () => {
       ...patch,
     });
 
-  const approval = (briefRevision: number) =>
+  const approval = (
+    briefRevision: number,
+    userReply = "Approve the production write for this brief.",
+  ) =>
     decodeFactoryApproval({
       ...stored,
       requestId: "req-1",
       taskId: "task-a",
       briefRevision,
       approvedBy: actor,
-      userReply: "Approve the production write for this brief.",
+      userReply,
       at,
     });
 
@@ -992,10 +1022,9 @@ describe("deriveTaskStatus", () => {
     readonly board: FactoryBoard;
     readonly brief: FactoryBrief;
     readonly session?: FactoryInterviewSession;
-    readonly result?: ReturnType<typeof result>;
+    readonly results?: ReadonlyArray<ReturnType<typeof result>>;
     readonly approval?: ReturnType<typeof approval>;
     readonly launch?: ReturnType<typeof launch>;
-    readonly childActive: boolean;
     readonly upstreamStatuses: Readonly<Record<string, FactoryTaskStatus>>;
     readonly upstreamResults: DeriveFactoryTaskStatusInput["upstreamResults"];
   }
@@ -1004,11 +1033,10 @@ describe("deriveTaskStatus", () => {
     deriveTaskStatus({
       board: world.board,
       brief: world.brief,
-      childActive: world.childActive,
+      results: world.results ?? [],
       upstreamStatuses: world.upstreamStatuses,
       upstreamResults: world.upstreamResults,
       ...(world.session !== undefined ? { session: world.session } : {}),
-      ...(world.result !== undefined ? { result: world.result } : {}),
       ...(world.approval !== undefined ? { approval: world.approval } : {}),
       ...(world.launch !== undefined ? { launch: world.launch } : {}),
     });
@@ -1020,7 +1048,6 @@ describe("deriveTaskStatus", () => {
     let world: World = {
       board: board(),
       brief: brief(),
-      childActive: false,
       upstreamStatuses: { "task-b": "draft" },
       upstreamResults: [],
     };
@@ -1055,43 +1082,40 @@ describe("deriveTaskStatus", () => {
       {
         name: "child launched",
         status: "running",
-        apply: (current) => ({ ...current, launch: launch(1, 1), childActive: true }),
+        apply: (current) => ({ ...current, launch: launch(1, 1) }),
       },
       {
         name: "attempt blocked",
         status: "blocked",
         apply: (current) => ({
           ...current,
-          result: result(1, 1, "blocked"),
-          childActive: false,
+          results: [result(1, 1, "blocked")],
         }),
       },
       {
         name: "retry after blocked",
         status: "running",
-        apply: (current) => ({ ...current, launch: launch(1, 2), childActive: true }),
+        apply: (current) => ({ ...current, launch: launch(1, 2) }),
       },
       {
         name: "attempt failed",
         status: "failed",
         apply: (current) => ({
           ...current,
-          result: result(1, 2, "failed"),
-          childActive: false,
+          results: [result(1, 2, "failed")],
         }),
       },
       {
         name: "retry after failed",
         status: "running",
-        apply: (current) => ({ ...current, launch: launch(1, 3), childActive: true }),
+        apply: (current) => ({ ...current, launch: launch(1, 3) }),
       },
       {
         name: "attempt cancelled",
         status: "cancelled",
         apply: (current) => ({
           ...current,
-          result: result(1, 3, "cancelled"),
-          childActive: false,
+          results: [result(1, 3, "cancelled")],
         }),
       },
       {
@@ -1102,16 +1126,15 @@ describe("deriveTaskStatus", () => {
       {
         name: "launch the new revision",
         status: "running",
-        apply: (current) => ({ ...current, launch: launch(2, 1), childActive: true }),
+        apply: (current) => ({ ...current, launch: launch(2, 1) }),
       },
       {
         name: "done against the current upstream",
         status: "done",
         apply: (current) => ({
           ...current,
-          childActive: false,
           upstreamResults: [upstream],
-          result: result(2, 1, "done", { consumed: [upstream] }),
+          results: [result(2, 1, "done", { consumed: [upstream] })],
         }),
       },
       {
@@ -1125,15 +1148,14 @@ describe("deriveTaskStatus", () => {
       {
         name: "launch the revised brief",
         status: "running",
-        apply: (current) => ({ ...current, launch: launch(3, 1), childActive: true }),
+        apply: (current) => ({ ...current, launch: launch(3, 1) }),
       },
       {
         name: "done again",
         status: "done",
         apply: (current) => ({
           ...current,
-          childActive: false,
-          result: result(3, 1, "done", { consumed: [upstream] }),
+          results: [result(3, 1, "done", { consumed: [upstream] })],
         }),
       },
       {
@@ -1145,8 +1167,8 @@ describe("deriveTaskStatus", () => {
         }),
       },
       {
-        name: "production without approval",
-        status: "awaitingProductionApproval",
+        name: "board moved to production, brief still written for dev",
+        status: "draft",
         apply: (current) => ({
           ...current,
           board: board({
@@ -1156,22 +1178,45 @@ describe("deriveTaskStatus", () => {
         }),
       },
       {
+        name: "brief revised for production, approved only for the old revision",
+        status: "awaitingProductionApproval",
+        apply: (current) => ({
+          ...current,
+          approval: approval(3),
+          brief: brief({
+            revision: 4,
+            dependsOn: ["task-b"],
+            environment: { stage: "production" },
+          }),
+        }),
+      },
+      {
         name: "user approved this brief revision",
         status: "ready",
-        apply: (current) => ({ ...current, approval: approval(3) }),
+        apply: (current) => ({ ...current, approval: approval(4) }),
       },
       {
-        name: "retry launch after a stale done",
+        name: "launch in production",
         status: "running",
-        apply: (current) => ({ ...current, launch: launch(3, 2), childActive: true }),
+        apply: (current) => ({ ...current, launch: launch(4, 1) }),
       },
       {
-        name: "done on the new attempt",
+        name: "done in production",
         status: "done",
         apply: (current) => ({
           ...current,
-          childActive: false,
-          result: result(3, 2, "done", { consumed: [{ ...upstream, attempt: 2 }] }),
+          results: [result(4, 1, "done", { consumed: [{ ...upstream, attempt: 2 }] })],
+        }),
+      },
+      {
+        name: "tenant changed after the task was done and approved",
+        status: "draft",
+        apply: (current) => ({
+          ...current,
+          board: board({
+            finalConfirmation: confirmation,
+            environment: { stage: "production", tenant: "other" },
+          }),
         }),
       },
     ];
@@ -1195,22 +1240,44 @@ describe("deriveTaskStatus", () => {
     const status = derive({
       board: readyBoard(),
       brief: brief(),
-      result: result(1, 1, "cancelled", { consumed: [upstream] }),
+      results: [result(1, 1, "cancelled", { consumed: [upstream] })],
       launch: launch(1, 2),
-      childActive: true,
       upstreamStatuses: {},
       upstreamResults: [],
     });
     expect(status).toBe("cancelled");
   });
 
-  it("does not let an active child override a result for the same attempt", () => {
+  it("keeps a cancelled attempt above a later attempt's result", () => {
+    const cancelledThenDone = {
+      board: readyBoard(),
+      results: [result(1, 2, "done"), result(1, 1, "cancelled")],
+      upstreamStatuses: {},
+      upstreamResults: [],
+    };
+    expect(derive({ ...cancelledThenDone, brief: brief() })).toBe("cancelled");
+    expect(derive({ ...cancelledThenDone, brief: brief({ revision: 2 }) })).toBe("ready");
+  });
+
+  it("keeps a launch without a result running, so an ended child is not launched again", () => {
+    const world = {
+      board: readyBoard(),
+      brief: brief(),
+      upstreamStatuses: {},
+      upstreamResults: [],
+    };
+    expect(derive({ ...world, launch: launch(1, 1) })).toBe("running");
+    expect(derive({ ...world, launch: launch(1, 1), results: [result(1, 1, "failed")] })).toBe(
+      "failed",
+    );
+  });
+
+  it("does not let a launch override the result of the same attempt", () => {
     const status = derive({
       board: readyBoard(),
       brief: brief(),
-      result: result(1, 1, "done"),
+      results: [result(1, 1, "done")],
       launch: launch(1, 1),
-      childActive: true,
       upstreamStatuses: {},
       upstreamResults: [],
     });
@@ -1223,9 +1290,8 @@ describe("deriveTaskStatus", () => {
         finalConfirmation: confirmation,
         environment: { stage: "production" },
       }),
-      brief: brief(),
+      brief: brief({ environment: { stage: "production" } }),
       launch: launch(1, 1),
-      childActive: true,
       upstreamStatuses: {},
       upstreamResults: [],
     });
@@ -1236,13 +1302,32 @@ describe("deriveTaskStatus", () => {
           finalConfirmation: confirmation,
           environment: { stage: "sandbox" },
         }),
-        brief: brief(),
+        brief: brief({ environment: { stage: "sandbox" } }),
         launch: launch(1, 1),
-        childActive: true,
         upstreamStatuses: {},
         upstreamResults: [],
       }),
     ).toBe("running");
+  });
+
+  it("does not take a generic reply as a confirmation or a production approval", () => {
+    const world = { upstreamStatuses: {}, upstreamResults: [] };
+    expect(
+      derive({
+        ...world,
+        board: board({ finalConfirmation: accept("ok, continue") }),
+        brief: brief(),
+      }),
+    ).toBe("draft");
+    const production = {
+      ...world,
+      board: board({ finalConfirmation: confirmation, environment: { stage: "production" } }),
+      brief: brief({ environment: { stage: "production" } }),
+    };
+    expect(derive({ ...production, approval: approval(1, "OK.") })).toBe(
+      "awaitingProductionApproval",
+    );
+    expect(derive({ ...production, approval: approval(1) })).toBe("ready");
   });
 
   it("uses the brief's interview session when one is linked", () => {
@@ -1254,7 +1339,6 @@ describe("deriveTaskStatus", () => {
       derive({
         board: readyBoard(),
         brief: linked,
-        childActive: false,
         upstreamStatuses: {},
         upstreamResults: [],
       }),
@@ -1264,7 +1348,6 @@ describe("deriveTaskStatus", () => {
         board: board(),
         brief: linked,
         session: confirmed,
-        childActive: false,
         upstreamStatuses: {},
         upstreamResults: [],
       }),
@@ -1283,7 +1366,6 @@ describe("deriveTaskStatus", () => {
             },
           }),
         ),
-        childActive: false,
         upstreamStatuses: {},
         upstreamResults: [],
       }),
