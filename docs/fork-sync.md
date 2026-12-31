@@ -48,3 +48,9 @@ Pushes made with `GITHUB_TOKEN` don't trigger other workflows. Pushes made with 
 ## Upstream workflows in this fork
 
 The fork carries every upstream workflow in `.github/workflows` (CI, releases, mobile builds, relay deploys, issue and PR bots, and more). Once Actions is enabled they may run on their own triggers, including schedules. Most of them fail without upstream's secrets. To stop one, disable it in the Actions tab (**⋯ → Disable workflow**). Editing or deleting the upstream files would cause merge conflicts later, so disabling them in the Actions tab is the better option.
+
+## Checks on this fork's pull requests
+
+Upstream's **CI** workflow only runs on Blacksmith runners, which this fork does not have, so its jobs wait and are then cancelled. [`.github/workflows/fork-ci.yml`](../.github/workflows/fork-ci.yml) exists only in this fork and runs `vp run check:changed` on GitHub's own runners instead. Its check is called **Fork check**.
+
+It covers what that command covers: format, lint, types, unused code, translations, and the tests beside the changed files. It does not run the full test suites, the desktop build, or the release checks, and its summary lists the ones it left out.
