@@ -4,7 +4,6 @@ import * as Schema from "effect/Schema";
 import {
   FACTORY_DOCUMENT_WRITERS,
   FACTORY_TASK_STATUSES,
-  FACTORY_TASK_TRANSITIONS,
   canTransition,
   decodeArtifactPointer,
   decodeFactoryApproval,
@@ -23,6 +22,8 @@ import {
   factoryInterviewPath,
   factoryLaunchPath,
   factoryResultPath,
+  FactoryInterviewId,
+  FactoryRequestId,
   FactoryTaskId,
   findCredentialLikeStrings,
   highestFactoryNumber,
@@ -37,6 +38,8 @@ import {
 
 const decodeTaskId = Schema.decodeSync(FactoryTaskId);
 const taskB = decodeTaskId("task-b");
+const requestId = Schema.decodeSync(FactoryRequestId)("req-1");
+const sessionId = Schema.decodeSync(FactoryInterviewId)("session-1");
 
 const at = "2026-06-01T00:00:00.000Z";
 const actor = { kind: "user" as const, name: "Ada" };
@@ -79,20 +82,6 @@ const confirmedRound = (round: number, patch: Record<string, unknown> = {}) => (
   ...patch,
 });
 
-const sessionPlain = (rounds: ReadonlyArray<unknown>, patch: Record<string, unknown> = {}) => ({
-  ...stored,
-  sessionId: "session-1",
-  requestId: "req-1",
-  attempt: 1,
-  scope: { kind: "orchestrator" as const },
-  rounds,
-  decisions: [],
-  glossary: [{ term: "tenant", meaning: "The sandbox directory" }],
-  ...patch,
-});
-
-const loadSession = (plain: unknown) => decodeFactoryInterviewSession(plain);
-
 const decision = (id: string, patch: Record<string, unknown> = {}) => ({
   decisionId: id,
   sessionId: "session-1",
@@ -105,6 +94,29 @@ const decision = (id: string, patch: Record<string, unknown> = {}) => ({
   confirmedAt: at,
   ...patch,
 });
+
+const sessionPlain = (
+  rounds: ReadonlyArray<{
+    readonly round: number;
+    readonly confirmation?: { readonly verdict: string };
+    readonly [field: string]: unknown;
+  }>,
+  patch: Record<string, unknown> = {},
+) => ({
+  ...stored,
+  sessionId: "session-1",
+  requestId: "req-1",
+  attempt: 1,
+  scope: { kind: "orchestrator" as const },
+  rounds,
+  decisions: rounds
+    .filter((round) => round.confirmation?.verdict === "accept")
+    .map(({ round }) => decision(`decision-${round}`, { round })),
+  glossary: [{ term: "tenant", meaning: "The sandbox directory" }],
+  ...patch,
+});
+
+const loadSession = (plain: unknown) => decodeFactoryInterviewSession(plain);
 
 interface PlainBrief {
   schemaVersion: 1;
@@ -289,6 +301,7 @@ describe("secrets, inputs, and artifacts", () => {
   it("rejects an absolute artifact path, a parent segment, and a bad sha256", () => {
     expect(() => decodeArtifactPointer({ kind: "file", path: "/etc/passwd" })).toThrow();
     expect(() => decodeArtifactPointer({ kind: "file", path: "C:\\temp\\secret" })).toThrow();
+    expect(() => decodeArtifactPointer({ kind: "file", path: "D:report.txt" })).toThrow();
     expect(() => decodeArtifactPointer({ kind: "file", path: "docs/../../etc/passwd" })).toThrow();
     expect(() =>
       decodeArtifactPointer({ kind: "file", path: "out/report.md", sha256: "abcd" }),
@@ -397,37 +410,38 @@ describe("briefs, launches, and paths", () => {
   });
 
   it("builds one path per writer and keeps Windows separators", () => {
-    expect(factoryBoardPath("/work/repo", "req-1", 2)).toBe(
+    const taskId = decodeTaskId("task-a");
+    expect(factoryBoardPath("/work/repo", requestId, 2)).toBe(
       "/work/repo/.factory/req-1/board/r2.yaml",
     );
-    expect(factoryBoardPath("/work/repo/", "req-1", 2)).toBe(
+    expect(factoryBoardPath("/work/repo/", requestId, 2)).toBe(
       "/work/repo/.factory/req-1/board/r2.yaml",
     );
-    expect(factoryBriefPath("/work/repo", "req-1", "task-a", 3)).toBe(
+    expect(factoryBriefPath("/work/repo", requestId, taskId, 3)).toBe(
       "/work/repo/.factory/req-1/briefs/task-a/r3.yaml",
     );
-    expect(factoryLaunchPath("/work/repo", "req-1", "task-a", 3, 2)).toBe(
+    expect(factoryLaunchPath("/work/repo", requestId, taskId, 3, 2)).toBe(
       "/work/repo/.factory/req-1/launches/task-a/r3-a2.yaml",
     );
-    expect(factoryApprovalPath("/work/repo", "req-1", "task-a", 3)).toBe(
+    expect(factoryApprovalPath("/work/repo", requestId, taskId, 3)).toBe(
       "/work/repo/.factory/req-1/approvals/task-a/r3.yaml",
     );
-    expect(factoryInterviewPath("/work/repo", "req-1", "session-1", 2)).toBe(
+    expect(factoryInterviewPath("/work/repo", requestId, sessionId, 2)).toBe(
       "/work/repo/.factory/req-1/interviews/session-1/a2.yaml",
     );
-    expect(factoryResultPath("/work/repo", "req-1", "task-a", 3, 2)).toBe(
+    expect(factoryResultPath("/work/repo", requestId, taskId, 3, 2)).toBe(
       "/work/repo/.factory/req-1/results/task-a/r3-a2.yaml",
     );
-    expect(factoryBoardPath("C:\\work\\repo", "req-1", 2)).toBe(
+    expect(factoryBoardPath("C:\\work\\repo", requestId, 2)).toBe(
       "C:\\work\\repo\\.factory\\req-1\\board\\r2.yaml",
     );
     const paths = [
-      factoryBoardPath("/work/repo", "req-1", 1),
-      factoryBriefPath("/work/repo", "req-1", "task-a", 1),
-      factoryLaunchPath("/work/repo", "req-1", "task-a", 1, 1),
-      factoryApprovalPath("/work/repo", "req-1", "task-a", 1),
-      factoryInterviewPath("/work/repo", "req-1", "session-1", 1),
-      factoryResultPath("/work/repo", "req-1", "task-a", 1, 1),
+      factoryBoardPath("/work/repo", requestId, 1),
+      factoryBriefPath("/work/repo", requestId, taskId, 1),
+      factoryLaunchPath("/work/repo", requestId, taskId, 1, 1),
+      factoryApprovalPath("/work/repo", requestId, taskId, 1),
+      factoryInterviewPath("/work/repo", requestId, sessionId, 1),
+      factoryResultPath("/work/repo", requestId, taskId, 1, 1),
     ];
     expect(new Set(paths).size).toBe(paths.length);
     expect(FACTORY_DOCUMENT_WRITERS.board).toEqual(["orchestrator"]);
@@ -583,6 +597,42 @@ describe("validateFactoryTaskGraph", () => {
     );
   });
 
+  it("reports a brief from another request and ignores that request's decisions", () => {
+    const foreignBrief = validParts();
+    atIndex(foreignBrief.briefs, 0).requestId = "req-2";
+    expect(graphIssues(foreignBrief)).toEqual([
+      { code: "briefRequestMismatch", taskId: "task-c", requestId: "req-2" },
+    ]);
+    const foreignSession = validParts();
+    atIndex(foreignSession.sessions, 0).requestId = "req-2";
+    expect(graphIssues(foreignSession)).toEqual([
+      { code: "decisionNotInSessions", taskId: "task-a", decisionId: "decision-1" },
+    ]);
+  });
+
+  it("reports a cited decision that was superseded or that two sessions define", () => {
+    const superseded = validParts();
+    superseded.sessions = [
+      sessionPlain([confirmedRound(1)], {
+        decisions: [decision("decision-1"), decision("decision-2", { supersedes: "decision-1" })],
+      }),
+    ];
+    expect(graphIssues(superseded)).toEqual([
+      { code: "decisionSuperseded", taskId: "task-a", decisionId: "decision-1" },
+    ]);
+    const ambiguous = validParts();
+    ambiguous.board.interviews = ["session-1", "session-2"];
+    ambiguous.sessions.push(
+      sessionPlain([confirmedRound(1)], {
+        sessionId: "session-2",
+        decisions: [decision("decision-1", { sessionId: "session-2" })],
+      }),
+    );
+    expect(graphIssues(ambiguous)).toEqual([
+      { code: "decisionAmbiguous", taskId: "task-a", decisionId: "decision-1" },
+    ]);
+  });
+
   it("reports an interview session the board does not list", () => {
     const parts = validParts();
     atIndex(parts.briefs, 2).interviewSessionId = "missing-session";
@@ -679,6 +729,12 @@ describe("validateInterview", () => {
       },
     ]);
     expect(issuesFor(reask)).toEqual([]);
+  });
+
+  it("rejects a round without questions, so an empty re-ask cannot settle a rejection", () => {
+    expect(() =>
+      loadSession(sessionPlain([confirmedRound(1, { questions: [], answers: [] })])),
+    ).toThrow();
   });
 
   it("rejects a round that skips a rejection instead of re-asking it", () => {
@@ -822,6 +878,78 @@ describe("validateInterview", () => {
     ).toEqual([]);
   });
 
+  it("requires a decision record for every item of an accepted summary", () => {
+    const missing = { code: "decisionMissing", sessionId: "session-1", round: 1 };
+    expect(issuesFor(sessionPlain([confirmedRound(1)], { decisions: [] }))).toEqual([
+      { ...missing, decision: "Tenant" },
+    ]);
+    const twoItems = confirmedRound(1, {
+      summary: [summaryItem(), { ...summaryItem(), decision: "Region" }],
+    });
+    expect(issuesFor(sessionPlain([twoItems], { decisions: [decision("decision-1")] }))).toEqual([
+      { ...missing, decision: "Region" },
+    ]);
+    const onlyRoundOne = { decisions: [decision("decision-1")] };
+    expect(issuesFor(sessionPlain([confirmedRound(1), confirmedRound(2)], onlyRoundOne))).toEqual([
+      { ...missing, round: 2, decision: "Tenant" },
+    ]);
+    const otherChoice = [decision("decision-1", { chosen: "prod" })];
+    expect(issuesFor(sessionPlain([confirmedRound(1)], { decisions: otherChoice }))).toEqual([
+      { ...missing, decision: "Tenant" },
+    ]);
+    const modified = confirmedRound(1, {
+      confirmation: {
+        verdict: "modify",
+        confirmedBy: actor,
+        at,
+        userReply: "Change question 1 to prod.",
+        modifications: ["Use prod"],
+      },
+    });
+    expect(issuesFor(sessionPlain([modified], { decisions: otherChoice }))).toEqual([]);
+  });
+
+  it("rejects a decision id used twice, which would hide a supersede cycle", () => {
+    expect(
+      issuesFor(
+        sessionPlain([confirmedRound(1)], {
+          decisions: [
+            decision("decision-1", { supersedes: "decision-2" }),
+            decision("decision-2", { supersedes: "decision-1" }),
+            decision("decision-1", { supersedes: "decision-3" }),
+            decision("decision-3"),
+          ],
+        }),
+      ),
+    ).toEqual([{ code: "duplicateDecisionId", sessionId: "session-1", decisionId: "decision-1" }]);
+  });
+
+  it("rejects a decision from another session or on a question its round did not ask", () => {
+    expect(
+      issuesFor(
+        sessionPlain([confirmedRound(1)], {
+          decisions: [decision("decision-1", { sessionId: "session-2" })],
+        }),
+      ),
+    ).toEqual([
+      { code: "decisionSessionMismatch", sessionId: "session-1", decisionId: "decision-1" },
+    ]);
+    const onQuestion = (asked: { round: number; number: number }) =>
+      codes(
+        issuesFor(
+          sessionPlain([confirmedRound(1), confirmedRound(2)], {
+            decisions: [
+              decision("decision-1", { question: asked }),
+              decision("decision-2", { round: 2 }),
+            ],
+          }),
+        ),
+      );
+    expect(onQuestion({ round: 1, number: 1 })).toEqual([]);
+    expect(onQuestion({ round: 1, number: 2 })).toEqual(["decisionQuestionMissing"]);
+    expect(onQuestion({ round: 2, number: 1 })).toEqual(["decisionQuestionMissing"]);
+  });
+
   it("rejects a decision whose round is not confirmed accept or modify", () => {
     expect(
       codes(
@@ -906,9 +1034,29 @@ describe("findCredentialLikeStrings", () => {
     expect(kindsAt("header.payload.signature")).toEqual([]);
   });
 
-  it("finds client_secret= and ignores the name alone", () => {
-    expect(kindsAt("client_secret=fake-not-a-secret")).toContain("clientSecret");
+  it("finds an assigned client secret and ignores the name alone", () => {
+    for (const text of [
+      "client_secret=fake-not-a-secret",
+      "client_secret: fake-not-a-secret",
+      '{"clientSecret": "fake-not-a-secret"}',
+    ]) {
+      expect(kindsAt(text), text).toEqual(["clientSecret"]);
+    }
     expect(kindsAt("client_secret is not set")).toEqual([]);
+    expect(kindsAt("client_secret: not set")).toEqual([]);
+  });
+
+  it("finds a plain value under a credential name and ignores a handle there", () => {
+    expect(
+      findCredentialLikeStrings({
+        sharedFacts: { client_secret: "fake value", passwordPolicy: "twelve characters" },
+        inputs: { sqlPassword: { kind: "literal", value: "fake" } },
+        secrets: { client_secret: { kind: "env", name: "AZURE_CLIENT_SECRET" } },
+      }),
+    ).toEqual([
+      { path: "sharedFacts.client_secret", kind: "clientSecret" },
+      { path: "inputs.sqlPassword.value", kind: "password" },
+    ]);
   });
 
   it("finds password= and ignores the word password", () => {
@@ -928,8 +1076,19 @@ describe("findCredentialLikeStrings", () => {
     expect(blob.length).toBeGreaterThanOrEqual(32);
     expect(kindsAt(blob)).toContain("base64");
     expect(kindsAt("c2hvcnQgZmFrZQ==")).toEqual([]);
-    expect(kindsAt("ab".repeat(32))).toEqual([]);
     expect(findCredentialLikeStrings({ goal: "Ship the sandbox" })).toEqual([]);
+  });
+
+  it("does not take a path, a URL, a secret reference, or a hex digest for a blob", () => {
+    for (const text of [
+      "apps/server/src/orchestration/Layers/ProjectionPipeline",
+      "https://contoso.sharepoint.com/sites/HumanResources/Shared/Documents/Onboarding2024",
+      "op://Engineering/AzureServicePrincipal2024/credential",
+      "ab".repeat(32),
+      "9F86d081884C7d659a2FEaa0c55ad015A3bf4F1b2b0b822cd15d6c15B0f00a08",
+    ]) {
+      expect(kindsAt(text), text).toEqual([]);
+    }
   });
 
   it("reports the path of a nested string", () => {
@@ -994,11 +1153,12 @@ describe("deriveTaskStatus", () => {
       briefRevision,
       attempt,
       outcome,
-      outputs: {},
+      outputs: { report: "sandbox-report" },
       consumed: [],
       artifacts: [],
       assumptions: [],
       openQuestions: [],
+      writes: [],
       summary: "Finished the sandbox slice",
       finishedAt: at,
       ...patch,
@@ -1042,6 +1202,10 @@ describe("deriveTaskStatus", () => {
     });
 
   const readyBoard = () => board({ finalConfirmation: confirmation });
+  const writesToProduction = {
+    environment: { stage: "production" },
+    constraints: { ...constraints, writesAllowed: "dev-only" },
+  };
   const upstream = { taskId: taskB, briefRevision: 1, attempt: 1 };
 
   it("follows the transition table across a sequence of documents", () => {
@@ -1186,7 +1350,7 @@ describe("deriveTaskStatus", () => {
           brief: brief({
             revision: 4,
             dependsOn: ["task-b"],
-            environment: { stage: "production" },
+            ...writesToProduction,
           }),
         }),
       },
@@ -1216,6 +1380,17 @@ describe("deriveTaskStatus", () => {
           board: board({
             finalConfirmation: confirmation,
             environment: { stage: "production", tenant: "other" },
+          }),
+        }),
+      },
+      {
+        name: "tenant changed back, so the finished work counts again",
+        status: "done",
+        apply: (current) => ({
+          ...current,
+          board: board({
+            finalConfirmation: confirmation,
+            environment: { stage: "production" },
           }),
         }),
       },
@@ -1290,7 +1465,7 @@ describe("deriveTaskStatus", () => {
         finalConfirmation: confirmation,
         environment: { stage: "production" },
       }),
-      brief: brief({ environment: { stage: "production" } }),
+      brief: brief(writesToProduction),
       launch: launch(1, 1),
       upstreamStatuses: {},
       upstreamResults: [],
@@ -1322,12 +1497,73 @@ describe("deriveTaskStatus", () => {
     const production = {
       ...world,
       board: board({ finalConfirmation: confirmation, environment: { stage: "production" } }),
-      brief: brief({ environment: { stage: "production" } }),
+      brief: brief(writesToProduction),
     };
     expect(derive({ ...production, approval: approval(1, "OK.") })).toBe(
       "awaitingProductionApproval",
     );
     expect(derive({ ...production, approval: approval(1) })).toBe("ready");
+  });
+
+  it("does not ask for approval when a production brief may not write", () => {
+    expect(
+      derive({
+        board: board({ finalConfirmation: confirmation, environment: { stage: "production" } }),
+        brief: brief({ environment: { stage: "production" } }),
+        upstreamStatuses: {},
+        upstreamResults: [],
+      }),
+    ).toBe("ready");
+  });
+
+  it("fails a done result that misses an expected output or an upstream it had to consume", () => {
+    const world = {
+      board: readyBoard(),
+      brief: brief({ dependsOn: ["task-b"] }),
+      upstreamStatuses: { "task-b": "done" as const },
+      upstreamResults: [upstream, { ...upstream, taskId: decodeTaskId("task-c") }],
+    };
+    const done = (patch: Record<string, unknown>) =>
+      derive({ ...world, results: [result(1, 1, "done", patch)] });
+    expect(done({ consumed: [upstream] })).toBe("done");
+    expect(done({ consumed: [upstream, { ...upstream, taskId: "task-c" }] })).toBe("done");
+    expect(done({ consumed: [upstream], outputs: {} })).toBe("failed");
+    expect(done({ consumed: [] })).toBe("failed");
+  });
+
+  it("records each write as who, what, where, and fails a write the brief does not allow", () => {
+    const write = { who: "sp-factory-dev", what: "Added column Status", where: "sites/hr", at };
+    expect(() => result(1, 1, "done", { writes: [{ ...write, who: undefined }] })).toThrow();
+    const wrote = (writesAllowed: "none" | "dev-only") =>
+      derive({
+        board: readyBoard(),
+        brief: brief({ constraints: { ...constraints, writesAllowed } }),
+        results: [result(1, 1, "done", { writes: [write] })],
+        upstreamStatuses: {},
+        upstreamResults: [],
+      });
+    expect(wrote("dev-only")).toBe("done");
+    expect(wrote("none")).toBe("failed");
+  });
+
+  it("ignores a brief or an interview that belongs to another request", () => {
+    const world = { upstreamStatuses: {}, upstreamResults: [] };
+    expect(derive({ ...world, board: readyBoard(), brief: brief({ requestId: "req-2" }) })).toBe(
+      "draft",
+    );
+    expect(
+      derive({
+        ...world,
+        board: board(),
+        brief: brief({ interviewSessionId: "session-1" }),
+        session: loadSession(
+          sessionPlain([confirmedRound(1)], {
+            requestId: "req-2",
+            finalConfirmation: confirmation,
+          }),
+        ),
+      }),
+    ).toBe("draft");
   });
 
   it("uses the brief's interview session when one is linked", () => {
@@ -1373,14 +1609,20 @@ describe("deriveTaskStatus", () => {
   });
 
   it("refuses transitions the table does not list", () => {
-    for (const from of FACTORY_TASK_STATUSES) {
-      const targets: readonly FactoryTaskStatus[] = FACTORY_TASK_TRANSITIONS[from];
-      for (const to of FACTORY_TASK_STATUSES) {
-        expect(canTransition(from, to), `${from} -> ${to}`).toBe(targets.includes(to));
-      }
+    // Running needs a launch, which needs ready. A finished status needs a result of a running attempt.
+    const refused: ReadonlyArray<readonly [FactoryTaskStatus, FactoryTaskStatus]> = [
+      ["waitingOnDependencies", "running"],
+      ["waitingOnDependencies", "done"],
+      ["awaitingProductionApproval", "done"],
+      ["ready", "done"],
+      ["ready", "failed"],
+      ["blocked", "done"],
+      ["failed", "done"],
+      ["done", "failed"],
+      ["cancelled", "done"],
+    ];
+    for (const [from, to] of refused) {
+      expect(canTransition(from, to), `${from} -> ${to}`).toBe(false);
     }
-    expect(FACTORY_TASK_TRANSITIONS.done).toContain("ready");
-    expect(FACTORY_TASK_TRANSITIONS.failed).toContain("running");
-    expect(FACTORY_TASK_TRANSITIONS.blocked).toContain("running");
   });
 });

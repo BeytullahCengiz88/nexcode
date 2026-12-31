@@ -43,6 +43,10 @@ Each path names one writer, with one exception. A child that was cancelled or cr
 its result, so once the child has ended without one the orchestrator records `cancelled` or `failed`
 for that attempt. Creation is exclusive: if the child's own result is already there, it stands.
 
+A result's `writes` lists every change the attempt made outside the store, with who, what, and
+where. That is the request's audit trail. The orchestrator cannot know what a crashed child wrote,
+so the result it records says so in `summary`.
+
 ## Write protocol
 
 Board and brief revisions are append-only. Create one exclusively: write a temp file in the same
@@ -77,19 +81,27 @@ One live orchestrator per request.
 1. `cancelled`, when any result for this brief revision has outcome `cancelled`. A later attempt
    does not clear it. A result from an older brief revision is ignored, so a new revision can.
 2. A `done` result whose `consumed` entries are not the upstreams' current results is ignored.
-3. `draft`, when the brief's `environment` is not the board's. The brief needs a new revision.
-4. `awaitingProductionApproval` when `environment.stage` is `production` and no explicit user
-   approval exists for this brief revision.
+3. `draft`, when the brief's `requestId` or `environment` is not the board's. The brief needs a new
+   revision.
+4. `awaitingProductionApproval` when `environment.stage` is `production`, the brief allows writes,
+   and no explicit user approval exists for this brief revision.
 5. `running`, when a launch of this brief revision is newer than the current result.
-6. `done`, `blocked`, or `failed` from that result.
+6. `done`, `blocked`, or `failed` from that result. A `done` result counts as `failed` when it lacks
+   an expected output, omits a direct dependency from `consumed`, or lists a write although the
+   brief allows none.
 7. `waitingOnDependencies`, when a dependency is not `done`.
 8. `draft`, when there is no explicit final interview confirmation of `accept` or `modify`. A brief
-   with `interviewSessionId` uses that session. Otherwise the board's `finalConfirmation` counts.
+   with `interviewSessionId` uses that session, if it belongs to the same request. Otherwise the
+   board's `finalConfirmation` counts.
 9. `ready`.
 
-`FACTORY_TASK_TRANSITIONS` lists the changes a sequence of these documents can produce.
-`canTransition` reads it. `done` returns to `ready` only when the brief revision moves or the done
-result goes stale. `failed` and `blocked` return to `running` when the attempt increases.
+`consumed` lists every direct dependency, used or not. It may also list an indirect one whose output
+the task read, so the caller passes the current results of both kinds.
+
+`canTransition` accepts the changes a sequence of these documents can produce. `done` returns to
+`ready` only when the brief revision moves or the done result goes stale. `failed` and `blocked`
+return to `running` when the attempt increases. Moving the board's environment away and back returns
+a task from `draft` to the status it had.
 
 A generic reply, as defined under Interview, is not an explicit confirmation or approval.
 
@@ -97,8 +109,9 @@ A generic reply, as defined under Interview, is not an explicit confirmation or 
 
 `validateInterview` checks one session.
 
-Rounds are numbered `1..n` with no gaps. Question numbers are unique inside a round. A question may
-depend only on a question in an earlier round that was confirmed `accept` or `modify`.
+Rounds are numbered `1..n` with no gaps. A round asks at least one question, and question numbers
+are unique inside it. A question may depend only on a question in an earlier round that was
+confirmed `accept` or `modify`.
 
 Round `k+1` exists only when round `k` was confirmed `accept` or `modify`, or round `k` was rejected
 and round `k+1` sets `reasks` to `k`. A rejected round stays in the file. It is re-asked, not
@@ -106,8 +119,13 @@ skipped or overwritten.
 
 A confirmed round has an answer for every question and a non-empty summary. `finalConfirmation` is
 `accept` or `modify`, and only once every round is settled: `accept` or `modify`, or a rejection
-whose re-ask chain ended that way. Decision records point at a confirmed `accept` or `modify` round
-in this session. `supersedes` points at a different existing decision and must not cycle.
+whose re-ask chain ended that way.
+
+Every summary item of an `accept` or `modify` round has a decision record with the same `decision`
+text. After `accept` the recorded choice is the summarized one; after `modify` it may differ.
+Decision records point at such a round in this session, and their ids are unique. `supersedes`
+points at a different existing decision and must not cycle. A brief cites only decisions that are
+not superseded and that exactly one of the board's interviews defines.
 
 A confirmation whose reply holds only filler words such as `ok`, `continue`, `go on`, `sure`, or
 `fine`, in any combination or punctuation, is generic and not explicit. `yes` or `agreed` is not
@@ -118,10 +136,11 @@ explicit on a round with more than one question unless the reply names a questio
 `SecretHandle` is `env`, `secretRef`, or `secretReference`. No variant has a value. An input cannot
 be a secret. Decoders use `onExcessProperty: "error"`, so a `value` beside a handle fails.
 
-`findCredentialLikeStrings` scans every string for bearer tokens, JWT-shaped text, `client_secret=`,
-`password=`, connection strings with `AccountKey=` or `Password=`, and long base64 blobs (32
-characters or more, mixed-case or padded). It returns paths. It is a guard, not proof. A hex digest
-is not treated as a blob.
+`findCredentialLikeStrings` scans every string for bearer tokens, JWT-shaped text, a value assigned
+to a client secret, password, or account key, and long base64 blobs. A plain value stored under one
+of those names counts too, including a literal input. It returns paths. It is a guard, not proof: a
+blob is recognized by how often it switches between cases and digits, so a rare name full of digits
+is flagged and a rare blob is not.
 
 ## Limitations
 

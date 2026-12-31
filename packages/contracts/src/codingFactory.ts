@@ -56,7 +56,7 @@ const Sha256 = TrimmedNonEmptyString.check(Schema.isPattern(/^[a-fA-F0-9]{64}$/)
 });
 
 const isRelativeArtifactPath = Schema.makeFilter((value: string) => {
-  if (value.startsWith("/") || value.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(value)) {
+  if (value.startsWith("/") || value.startsWith("\\") || /^[A-Za-z]:/.test(value)) {
     return "Artifact file paths stay relative to the store.";
   }
   return value.split(/[\\/]/).includes("..") ? "Artifact file paths cannot contain '..'." : true;
@@ -234,6 +234,13 @@ const FactoryConsumedResult = Schema.Struct({
   attempt: PositiveInt,
 });
 
+const FactoryWrite = Schema.Struct({
+  who: TrimmedNonEmptyString.annotate({ description: "The identity the write ran as." }),
+  what: TrimmedNonEmptyString,
+  where: TrimmedNonEmptyString,
+  at: IsoDateTime,
+});
+
 export const FactoryTaskResult = Schema.Struct({
   ...storedDocumentFields,
   requestId: FactoryRequestId,
@@ -246,6 +253,9 @@ export const FactoryTaskResult = Schema.Struct({
   artifacts: Schema.Array(ArtifactPointer),
   assumptions: Schema.Array(TrimmedNonEmptyString),
   openQuestions: Schema.Array(TrimmedNonEmptyString),
+  writes: Schema.Array(FactoryWrite).annotate({
+    description: "Every change this attempt made outside the store.",
+  }),
   summary: TrimmedNonEmptyString,
   failure: Schema.optional(
     Schema.Struct({
@@ -316,7 +326,7 @@ const FactoryInterviewSummaryItem = Schema.Struct({
 const roundFields = {
   round: PositiveInt,
   reasks: Schema.optional(PositiveInt),
-  questions: Schema.Array(FactoryInterviewQuestion),
+  questions: Schema.NonEmptyArray(FactoryInterviewQuestion),
   answers: Schema.Array(FactoryInterviewAnswer),
   summary: Schema.Array(FactoryInterviewSummaryItem),
 };
@@ -402,20 +412,23 @@ const factoryJoin = (storeRoot: string, ...parts: readonly string[]): string => 
   return [storeRoot.replace(/[\\/]+$/, ""), ".factory", ...parts].join(separator);
 };
 
-export const factoryBoardPath = (storeRoot: string, requestId: string, revision: number): string =>
-  factoryJoin(storeRoot, requestId, "board", `r${revision}.yaml`);
+export const factoryBoardPath = (
+  storeRoot: string,
+  requestId: FactoryRequestId,
+  revision: number,
+): string => factoryJoin(storeRoot, requestId, "board", `r${revision}.yaml`);
 
 export const factoryBriefPath = (
   storeRoot: string,
-  requestId: string,
-  taskId: string,
+  requestId: FactoryRequestId,
+  taskId: FactoryTaskId,
   revision: number,
 ): string => factoryJoin(storeRoot, requestId, "briefs", taskId, `r${revision}.yaml`);
 
 export const factoryLaunchPath = (
   storeRoot: string,
-  requestId: string,
-  taskId: string,
+  requestId: FactoryRequestId,
+  taskId: FactoryTaskId,
   briefRevision: number,
   attempt: number,
 ): string =>
@@ -423,22 +436,22 @@ export const factoryLaunchPath = (
 
 export const factoryApprovalPath = (
   storeRoot: string,
-  requestId: string,
-  taskId: string,
+  requestId: FactoryRequestId,
+  taskId: FactoryTaskId,
   briefRevision: number,
 ): string => factoryJoin(storeRoot, requestId, "approvals", taskId, `r${briefRevision}.yaml`);
 
 export const factoryInterviewPath = (
   storeRoot: string,
-  requestId: string,
-  sessionId: string,
+  requestId: FactoryRequestId,
+  sessionId: FactoryInterviewId,
   attempt: number,
 ): string => factoryJoin(storeRoot, requestId, "interviews", sessionId, `a${attempt}.yaml`);
 
 export const factoryResultPath = (
   storeRoot: string,
-  requestId: string,
-  taskId: string,
+  requestId: FactoryRequestId,
+  taskId: FactoryTaskId,
   briefRevision: number,
   attempt: number,
 ): string =>
@@ -467,6 +480,11 @@ export type FactoryGraphIssue =
   | { readonly code: "selfDependency"; readonly taskId: FactoryTaskId }
   | { readonly code: "dependencyCycle"; readonly path: readonly FactoryTaskId[] }
   | { readonly code: "briefTaskNotOnBoard"; readonly taskId: FactoryTaskId }
+  | {
+      readonly code: "briefRequestMismatch";
+      readonly taskId: FactoryTaskId;
+      readonly requestId: FactoryRequestId;
+    }
   | {
       readonly code: "briefDomainMismatch";
       readonly taskId: FactoryTaskId;
@@ -505,7 +523,7 @@ export type FactoryGraphIssue =
       readonly key: string;
     }
   | {
-      readonly code: "decisionNotInSessions";
+      readonly code: "decisionNotInSessions" | "decisionSuperseded" | "decisionAmbiguous";
       readonly taskId: FactoryTaskId;
       readonly decisionId: FactoryDecisionId;
     }
@@ -566,17 +584,21 @@ const transitiveDependencies = (
   return seen;
 };
 
-const knownDecisionIds = (
-  board: FactoryBoard,
-  sessions: ReadonlyArray<FactoryInterviewSession>,
-): ReadonlySet<FactoryDecisionId> => {
+const boardDecisions = (board: FactoryBoard, sessions: ReadonlyArray<FactoryInterviewSession>) => {
   const listed = new Set(board.interviews);
-  const ids = new Set<FactoryDecisionId>();
+  const definedBy = new Map<FactoryDecisionId, FactoryInterviewId>();
+  const ambiguous = new Set<FactoryDecisionId>();
+  const superseded = new Set<FactoryDecisionId>();
   for (const session of sessions) {
-    if (!listed.has(session.sessionId)) continue;
-    for (const decision of session.decisions) ids.add(decision.decisionId);
+    if (session.requestId !== board.requestId || !listed.has(session.sessionId)) continue;
+    for (const { decisionId, supersedes } of session.decisions) {
+      const definer = definedBy.get(decisionId);
+      if (definer !== undefined && definer !== session.sessionId) ambiguous.add(decisionId);
+      definedBy.set(decisionId, session.sessionId);
+      if (supersedes !== undefined) superseded.add(supersedes);
+    }
   }
-  return ids;
+  return { definedBy, ambiguous, superseded };
 };
 
 /**
@@ -609,7 +631,7 @@ export function validateFactoryTaskGraph(
   const cycle = findCycle(edges);
   if (cycle !== undefined) issues.push({ code: "dependencyCycle", path: cycle });
 
-  const decisions = knownDecisionIds(board, sessions);
+  const decisions = boardDecisions(board, sessions);
   const interviews = new Set(board.interviews);
   const seenBriefs = new Set<FactoryTaskId>();
   for (const brief of briefs) {
@@ -617,6 +639,13 @@ export function validateFactoryTaskGraph(
       issues.push({ code: "duplicateTaskId", taskId: brief.taskId, source: "brief" });
     }
     seenBriefs.add(brief.taskId);
+    if (brief.requestId !== board.requestId) {
+      issues.push({
+        code: "briefRequestMismatch",
+        taskId: brief.taskId,
+        requestId: brief.requestId,
+      });
+    }
     const boardTask = board.tasks.find((task) => task.taskId === brief.taskId);
     if (boardTask === undefined) {
       issues.push({ code: "briefTaskNotOnBoard", taskId: brief.taskId });
@@ -672,9 +701,14 @@ export function validateFactoryTaskGraph(
       }
     }
     for (const decisionId of brief.decisionIds) {
-      if (!decisions.has(decisionId)) {
-        issues.push({ code: "decisionNotInSessions", taskId: brief.taskId, decisionId });
-      }
+      const code = !decisions.definedBy.has(decisionId)
+        ? "decisionNotInSessions"
+        : decisions.ambiguous.has(decisionId)
+          ? "decisionAmbiguous"
+          : decisions.superseded.has(decisionId)
+            ? "decisionSuperseded"
+            : undefined;
+      if (code !== undefined) issues.push({ code, taskId: brief.taskId, decisionId });
     }
     if (brief.interviewSessionId !== undefined && !interviews.has(brief.interviewSessionId)) {
       issues.push({
@@ -736,12 +770,13 @@ export type FactoryInterviewIssue =
       readonly round: number;
     }
   | {
-      readonly code: "decisionSessionMismatch";
+      readonly code: "decisionMissing";
       readonly sessionId: FactoryInterviewId;
-      readonly decisionId: FactoryDecisionId;
+      readonly round: number;
+      readonly decision: string;
     }
   | {
-      readonly code: "decisionQuestionMissing";
+      readonly code: "decisionSessionMismatch" | "duplicateDecisionId" | "decisionQuestionMissing";
       readonly sessionId: FactoryInterviewId;
       readonly decisionId: FactoryDecisionId;
     }
@@ -893,6 +928,24 @@ export function validateInterview(
           missing: "summary",
         });
       }
+      const verdict = round.confirmation.verdict;
+      for (const item of verdict === "reject" ? [] : round.summary) {
+        // A modify verdict changes the choice, so only an accepted choice has to match.
+        const recorded = session.decisions.some(
+          (decision) =>
+            decision.round === round.round &&
+            decision.decision === item.decision &&
+            (verdict === "modify" || decision.chosen === item.chosen),
+        );
+        if (!recorded) {
+          issues.push({
+            code: "decisionMissing",
+            sessionId,
+            round: round.round,
+            decision: item.decision,
+          });
+        }
+      }
       const questionNumbers = round.questions.map((question) => question.number);
       if (replyIsNotExplicit(round.confirmation.userReply, questionNumbers)) {
         issues.push({
@@ -921,9 +974,13 @@ export function validateInterview(
       issues.push({ code: "confirmationNotExplicit", sessionId, where: "final" });
     }
   }
-  const decisionIds = new Set(session.decisions.map((decision) => decision.decisionId));
+  const decisionIds = new Set<FactoryDecisionId>();
   const supersedes = new Map<FactoryDecisionId, readonly FactoryDecisionId[]>();
   for (const decision of session.decisions) {
+    if (decisionIds.has(decision.decisionId)) {
+      issues.push({ code: "duplicateDecisionId", sessionId, decisionId: decision.decisionId });
+    }
+    decisionIds.add(decision.decisionId);
     if (decision.supersedes !== undefined && decision.supersedes !== decision.decisionId) {
       supersedes.set(decision.decisionId, [decision.supersedes]);
     }
@@ -1001,49 +1058,68 @@ export interface FactoryCredentialFinding {
   readonly kind: FactoryCredentialKind;
 }
 
-const credentialKinds = (value: string): FactoryCredentialKind[] => {
+const CREDENTIAL_NAMES = [
+  ["clientSecret", "client[_-]?secret"],
+  ["password", "password"],
+  ["accountKey", "account[_-]?key"],
+] as const satisfies ReadonlyArray<readonly [FactoryCredentialKind, string]>;
+
+const CREDENTIAL_PATTERNS = CREDENTIAL_NAMES.map(([kind, name]) => ({
+  kind,
+  // After a colon the value must look like one token, so "password: not set" is prose.
+  assigned: new RegExp(`${name}["']?\\s*(?:=|:\\s*["']?[^\\s"']{8})`, "i"),
+  key: new RegExp(`${name}$`, "i"),
+}));
+
+const credentialKinds = (value: string, key: string): FactoryCredentialKind[] => {
   const kinds: FactoryCredentialKind[] = [];
   if (/\bBearer\s+[A-Za-z0-9\-._~+/]{8,}={0,2}/i.test(value)) kinds.push("bearer");
   if (/eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/.test(value)) kinds.push("jwt");
-  if (/client_secret\s*=/i.test(value)) kinds.push("clientSecret");
-  if (/password\s*=/i.test(value)) kinds.push("password");
-  if (/accountkey\s*=/i.test(value)) kinds.push("accountKey");
+  for (const pattern of CREDENTIAL_PATTERNS) {
+    if (pattern.assigned.test(value) || (pattern.key.test(key) && value.trim() !== "")) {
+      kinds.push(pattern.kind);
+    }
+  }
   if (hasBase64Blob(value)) kinds.push("base64");
   return kinds;
 };
 
-// Mixed-case, padded, or `+`/`/` tokens only. A hex digest is not treated as a blob.
-const hasBase64Blob = (value: string): boolean => {
-  const pattern = /(?:^|[^A-Za-z0-9+/])([A-Za-z0-9+/]{32,}={0,2})(?![A-Za-z0-9+/])/g;
-  for (const match of value.matchAll(pattern)) {
-    const token = match[1];
-    if (token === undefined || token.length < 32) continue;
-    if (/[+/=]/.test(token) || (/[A-Z]/.test(token) && /[a-z]/.test(token))) return true;
-  }
-  return false;
-};
+// Random text switches between cases and digits every two characters or so. Paths and names are made
+// of whole words, so their runs are longer.
+const hasBase64Blob = (value: string): boolean =>
+  (value.match(/[A-Za-z0-9+/]+={0,2}/g) ?? []).some((token) => {
+    if (token.length < 32 || !/[a-z]/.test(token) || !/[A-Z]/.test(token)) return false;
+    if (/^[0-9a-f]+$/i.test(token)) return false;
+    const runs = token.match(/[A-Z]?[a-z]+|[A-Z]+|\d+|\+/g) ?? [];
+    return token.length / runs.length < 4;
+  });
 
 /** Best-effort shape check. A miss is not proof the document holds no secret. */
 export function findCredentialLikeStrings(
   document: unknown,
 ): ReadonlyArray<FactoryCredentialFinding> {
   const findings: FactoryCredentialFinding[] = [];
-  const visit = (value: unknown, path: string): void => {
+  const visit = (value: unknown, path: string, key: string): void => {
     if (typeof value === "string") {
       const here = path === "" ? "$" : path;
-      for (const kind of credentialKinds(value)) findings.push({ path: here, kind });
+      for (const kind of credentialKinds(value, key)) findings.push({ path: here, kind });
       return;
     }
     if (Array.isArray(value)) {
-      value.forEach((item, index) => visit(item, `${path}[${index}]`));
+      value.forEach((item, index) => visit(item, `${path}[${index}]`, key));
       return;
     }
     if (typeof value !== "object" || value === null) return;
-    for (const [key, child] of Object.entries(value)) {
-      visit(child, path === "" ? key : `${path}.${key}`);
+    const isLiteralInput = "kind" in value && value.kind === "literal";
+    for (const [childKey, child] of Object.entries(value)) {
+      visit(
+        child,
+        path === "" ? childKey : `${path}.${childKey}`,
+        isLiteralInput && childKey === "value" ? key : childKey,
+      );
     }
   };
-  visit(document, "");
+  visit(document, "", "");
   return findings;
 }
 
@@ -1064,10 +1140,19 @@ export type FactoryTaskStatus = typeof FactoryTaskStatus.Type;
 
 // done -> ready is a new brief revision or a stale upstream, not an in-place edit.
 // Any status can return to draft: the board's environment moved, or a new brief revision links an
-// interview that is still open.
+// interview that is still open. Moving the environment back restores the status the task had.
 // failed and blocked return to running when a later attempt is launched.
-export const FACTORY_TASK_TRANSITIONS = {
-  draft: ["waitingOnDependencies", "ready", "awaitingProductionApproval"],
+const FACTORY_TASK_TRANSITIONS = {
+  draft: [
+    "waitingOnDependencies",
+    "ready",
+    "awaitingProductionApproval",
+    "running",
+    "blocked",
+    "done",
+    "failed",
+    "cancelled",
+  ],
   waitingOnDependencies: ["draft", "ready", "awaitingProductionApproval", "cancelled"],
   ready: ["draft", "waitingOnDependencies", "awaitingProductionApproval", "running", "cancelled"],
   awaitingProductionApproval: ["draft", "waitingOnDependencies", "ready", "running", "cancelled"],
@@ -1128,6 +1213,7 @@ export interface DeriveFactoryTaskStatusInput {
   readonly approval?: FactoryApproval;
   readonly launch?: FactoryLaunchRecord;
   readonly upstreamStatuses: Readonly<Record<string, FactoryTaskStatus>>;
+  /** Current result of every task this one depends on, directly or through another task. */
   readonly upstreamResults: ReadonlyArray<FactoryUpstreamResultRef>;
 }
 
@@ -1154,16 +1240,17 @@ const doneResultIsStale = (
 ): boolean => {
   if (result.outcome !== "done") return false;
   const currentByTask = new Map(upstreamResults.map((item) => [item.taskId, item]));
-  for (const consumed of result.consumed) {
+  return result.consumed.some((consumed) => {
     const current = currentByTask.get(consumed.taskId);
-    if (current === undefined || !sameConsumedResult(consumed, current)) return true;
-  }
-  for (const current of upstreamResults) {
-    const consumed = result.consumed.find((item) => item.taskId === current.taskId);
-    if (consumed === undefined || !sameConsumedResult(consumed, current)) return true;
-  }
-  return false;
+    return current === undefined || !sameConsumedResult(consumed, current);
+  });
 };
+
+const doneResultMissesBrief = (brief: FactoryBrief, result: FactoryTaskResult): boolean =>
+  result.outcome === "done" &&
+  (brief.expectedOutputs.some((output) => !Object.hasOwn(result.outputs, output)) ||
+    brief.dependsOn.some((taskId) => !result.consumed.some((item) => item.taskId === taskId)) ||
+    (brief.constraints.writesAllowed === "none" && result.writes.length > 0));
 
 const hasProductionApproval = (
   brief: FactoryBrief,
@@ -1178,7 +1265,8 @@ const hasProductionApproval = (
 
 const hasFinalInterviewConfirmation = (input: DeriveFactoryTaskStatusInput): boolean => {
   const confirmation = input.brief.interviewSessionId
-    ? input.session?.sessionId === input.brief.interviewSessionId
+    ? input.session?.sessionId === input.brief.interviewSessionId &&
+      input.session.requestId === input.brief.requestId
       ? input.session.finalConfirmation
       : undefined
     : input.board.finalConfirmation;
@@ -1199,9 +1287,15 @@ export function deriveTaskStatus(input: DeriveFactoryTaskStatusInput): FactoryTa
     current !== undefined && doneResultIsStale(current, input.upstreamResults)
       ? undefined
       : current;
-  if (!sameEnvironment(input.board.environment, input.brief.environment)) return "draft";
+  if (
+    input.brief.requestId !== input.board.requestId ||
+    !sameEnvironment(input.board.environment, input.brief.environment)
+  ) {
+    return "draft";
+  }
   if (
     input.board.environment.stage === "production" &&
+    input.brief.constraints.writesAllowed !== "none" &&
     !hasProductionApproval(input.brief, input.approval)
   ) {
     return "awaitingProductionApproval";
@@ -1215,6 +1309,7 @@ export function deriveTaskStatus(input: DeriveFactoryTaskStatusInput): FactoryTa
   ) {
     return "running";
   }
+  if (effective !== undefined && doneResultMissesBrief(input.brief, effective)) return "failed";
   if (
     effective?.outcome === "done" ||
     effective?.outcome === "blocked" ||
